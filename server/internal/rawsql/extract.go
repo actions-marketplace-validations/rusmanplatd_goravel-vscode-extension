@@ -94,26 +94,48 @@ func Extract(path string, src []byte, cat *indexer.Catalog) *FileInfo {
 	}
 	off := func(p token.Pos) int { return tf.Offset(p) }
 
-	// variable -> table name
-	vars := fi.TableVars
-	ast.Inspect(f, func(n ast.Node) bool {
-		as, ok := n.(*ast.AssignStmt)
-		if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+	// Collect table-name variables per function scope (plus package-level vars).
+	// fi.TableVars retains the file-wide map for callers that inspect it.
+	collectTableVars := func(node ast.Node, dst map[string]string) {
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				if len(x.Lhs) != 1 || len(x.Rhs) != 1 {
+					return true
+				}
+				id, ok := x.Lhs[0].(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if tname := extractTableNameExpr(x.Rhs[0], cat); tname != "" {
+					dst[id.Name] = tname
+					fi.TableVars[id.Name] = tname
+				}
+			case *ast.ValueSpec:
+				for i, id := range x.Names {
+					if i >= len(x.Values) {
+						break
+					}
+					if tname := extractTableNameExpr(x.Values[i], cat); tname != "" {
+						dst[id.Name] = tname
+						fi.TableVars[id.Name] = tname
+					}
+				}
+			}
 			return true
+		})
+	}
+	pkgVars := map[string]string{}
+	for _, decl := range f.Decls {
+		if _, isFunc := decl.(*ast.FuncDecl); !isFunc {
+			collectTableVars(decl, pkgVars)
 		}
-		id, ok := as.Lhs[0].(*ast.Ident)
-		if !ok {
-			return true
-		}
-		if tname := extractTableNameExpr(as.Rhs[0], cat); tname != "" {
-			vars[id.Name] = tname
-		}
-		return true
-	})
+	}
+	curVars := pkgVars
 
 	resolveSprintfArgTable := func(arg ast.Expr) string {
 		if id, ok := arg.(*ast.Ident); ok {
-			if t, exists := vars[id.Name]; exists {
+			if t, exists := curVars[id.Name]; exists {
 				return t
 			}
 		}
@@ -160,7 +182,7 @@ func Extract(path string, src []byte, cat *indexer.Catalog) *FileInfo {
 					sb.WriteString("__")
 				}
 			case *ast.Ident:
-				if t, ok := vars[x.Name]; ok {
+				if t, ok := curVars[x.Name]; ok {
 					d.VarRefs = append(d.VarRefs, VarRef{GoStart: off(x.Pos()), GoEnd: off(x.End()), Table: t})
 					sb.WriteString(t)
 				} else if exprs := env[x.Name]; len(exprs) > 0 && depth < 8 {
@@ -259,9 +281,15 @@ func Extract(path string, src []byte, cat *indexer.Catalog) *FileInfo {
 	}
 	for _, decl := range f.Decls {
 		if fd, ok := decl.(*ast.FuncDecl); ok && fd.Body != nil {
+			curVars = make(map[string]string, len(pkgVars))
+			for k, v := range pkgVars {
+				curVars[k] = v
+			}
+			collectTableVars(fd.Body, curVars)
 			handle(fd.Body, off(fd.Pos()))
 			analyzeQueries(fi, fd, cat, off, build)
 		} else {
+			curVars = pkgVars
 			handle(decl, -1)
 		}
 	}
