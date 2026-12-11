@@ -492,3 +492,25 @@ func f() {
 		t.Error("unexpected sqlToGo mapping")
 	}
 }
+
+func TestRawSQL_TableVarsScopedPerFunction(t *testing.T) {
+	_, cat := buildRichCat(t)
+	src := `package repo
+func seedUsers() {
+	table := models.User{}.TableName()
+	q := "SELECT COUNT(*) FROM " + table + " WHERE email = $1"
+	_ = q
+}
+
+func seedOrders() {
+	table := models.Order{}.TableName()
+	q := "SELECT COUNT(*) FROM " + table + " WHERE total > $1"
+	_ = q
+}
+`
+	fi := Extract("/proj/seeder.go", []byte(src), cat)
+	ds := Analyze(fi, cat)
+	if len(ds) != 0 {
+		t.Fatalf("expected no diagnostics when functions reuse local variable name 'table', got %+v", ds)
+	}
+}
